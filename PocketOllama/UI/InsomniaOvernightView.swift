@@ -38,7 +38,7 @@ public struct InsomniaOvernightView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            TimelineView(.periodic(every: 1.0, by: 1.0)) { context in
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
                 clockContent(date: context.date)
             }
 
