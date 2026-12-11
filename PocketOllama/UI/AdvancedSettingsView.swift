@@ -5,16 +5,37 @@ public struct AdvancedSettingsView: View {
     @ObservedObject var config = ConfigEngine.shared
     @ObservedObject var thermal = ThermalGovernor.shared
     @State private var apiKeyDraft: String = LLMServer.apiKey ?? ""
+    @State private var showingKVControl = false
 
     let hardware = HardwareAutoTuner.shared.detectProfile()
 
     public var body: some View {
-        NavigationView {
+        NavigationStack {
             ZStack {
                 PocketTheme.bgDeep.ignoresSafeArea()
 
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 12) {
+                        Button {
+                            showingKVControl = true
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("KV Cache & Context Budget")
+                                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                        .foregroundColor(PocketTheme.textPrimary)
+                                    Text("Max \(config.maxSafeContextTokens) tok · K:\(config.kvQuantK.uppercased()) V:\(config.kvQuantV.uppercased())")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundColor(PocketTheme.devCyan)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .foregroundColor(PocketTheme.textMuted)
+                            }
+                            .padding(12)
+                            .devCard(cornerRadius: 10)
+                        }
+
                         // Section 1: Metal & Compute Tuning
                         computeSection
 
@@ -47,6 +68,9 @@ public struct AdvancedSettingsView: View {
                     .foregroundColor(PocketTheme.devCyan)
                     .font(.system(size: 13, weight: .bold, design: .monospaced))
                 }
+            }
+            .sheet(isPresented: $showingKVControl) {
+                KVCacheControlView()
             }
         }
     }

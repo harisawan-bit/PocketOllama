@@ -3,27 +3,19 @@ import SwiftUI
 public struct MainTabView: View {
     @State private var selectedTab: Int = 0
 
-    init() {
-        let appearance = UITabBarAppearance()
-        appearance.configureWithOpaqueBackground()
-        appearance.backgroundColor = UIColor(red: 0.03, green: 0.04, blue: 0.06, alpha: 1.0)
-        appearance.shadowColor = UIColor.white.withAlphaComponent(0.08)
-
-        UITabBar.appearance().standardAppearance = appearance
-        UITabBar.appearance().scrollEdgeAppearance = appearance
-    }
+    init() {}
 
     public var body: some View {
         TabView(selection: $selectedTab) {
             DashboardBentoView()
                 .tabItem {
-                    Label("Server HUD", systemImage: "cpu.fill")
+                    Label("Server", systemImage: "cpu.fill")
                 }
                 .tag(0)
 
             ChatPlaygroundView()
                 .tabItem {
-                    Label("Terminal", systemImage: "terminal.fill")
+                    Label("Chat", systemImage: "terminal.fill")
                 }
                 .tag(1)
 
@@ -33,6 +25,6 @@ public struct MainTabView: View {
                 }
                 .tag(2)
         }
-        .accentColor(PocketTheme.devCyan)
+        .tint(PocketTheme.devCyan)
     }
 }

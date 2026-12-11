@@ -1,6 +1,15 @@
 import UIKit
 
 public final class AppDelegate: NSObject, UIApplicationDelegate {
+    public static var orientationLock: UIInterfaceOrientationMask = .allButUpsideDown
+
+    public func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        Self.orientationLock
+    }
+
     public func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
@@ -12,6 +21,24 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         _ = HardwareAutoTuner.shared.detectProfile()
         _ = ThermalGovernor.shared
         _ = MemoryScavenger.shared.purgeAndScavengeRAM(aggressive: ConfigEngine.shared.enableAllocatorRelief)
+        MemoryScavenger.shared.startPressureMonitoring(
+            onWarning: {
+                MemoryScavenger.shared.purgeAndScavengeRAM(aggressive: ConfigEngine.shared.enableAllocatorRelief)
+                Task { await LlamaEngine.shared.clearPrefixCache() }
+            },
+            onCritical: {
+                MemoryScavenger.shared.purgeAndScavengeRAM(aggressive: true)
+                Task {
+                    let busy = await LlamaEngine.shared.isBusy
+                    let ready = await LlamaEngine.shared.isModelReady
+                    if ready && !busy {
+                        await LlamaEngine.shared.unloadModel()
+                    } else {
+                        await LlamaEngine.shared.clearPrefixCache()
+                    }
+                }
+            }
+        )
 
         // NOTE: there is deliberately no AVAudioSession here. Activating a
         // .playback session with .duckOthers silenced the user's music every time

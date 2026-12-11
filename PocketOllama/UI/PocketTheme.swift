@@ -37,6 +37,26 @@ public struct DevCardModifier: ViewModifier {
     }
 }
 
+public enum NightPalette: String, CaseIterable, Identifiable {
+    case red = "Night Red"
+    case amber = "Warm Amber"
+    case dimMono = "Dim Mono"
+
+    public var id: String { rawValue }
+
+    public var primaryColor: Color {
+        switch self {
+        case .red:     return Color(red: 1.0, green: 0.23, blue: 0.19).opacity(0.38)
+        case .amber:   return Color(red: 1.0, green: 0.69, blue: 0.00).opacity(0.38)
+        case .dimMono: return Color.white.opacity(0.32)
+        }
+    }
+
+    public var secondaryColor: Color {
+        primaryColor.opacity(0.78)
+    }
+}
+
 public extension View {
     func devCard(cornerRadius: CGFloat = 12, borderColor: Color = PocketTheme.borderSubtle) -> some View {
         self.modifier(DevCardModifier(cornerRadius: cornerRadius, borderColor: borderColor))

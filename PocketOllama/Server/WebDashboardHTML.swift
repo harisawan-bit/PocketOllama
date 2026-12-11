@@ -47,12 +47,26 @@ public enum WebDashboardHTML {
         </head>
         <body>
             <div id="sidebar">
-                <div class="brand">⚡ POCKETOLLAMA // HUD</div>
+                <div class="brand">POCKETOLLAMA // SERVER</div>
                 <div class="status-badge"><div class="status-dot"></div> METAL SERVER ONLINE</div>
 
                 <div class="meta-section">
                     <div class="meta-label">Active Model</div>
-                    <div class="meta-val">\(modelName)</div>
+                    <div class="meta-val" id="ps-model">\(modelName)</div>
+                </div>
+
+                <div class="meta-section">
+                    <div class="meta-label">Live Telemetry</div>
+                    <div class="meta-val" id="ps-telemetry">-- t/s · KV --</div>
+                </div>
+
+                <div class="meta-section">
+                    <div class="meta-label">Wi-Fi GGUF Upload</div>
+                    <div id="drop-zone" style="border:1px dashed var(--border-subtle);border-radius:6px;padding:10px;font-size:11px;color:var(--text-secondary);text-align:center;cursor:pointer;">
+                        Drop .gguf here or click to select
+                        <input id="gguf-file" type="file" accept=".gguf" style="display:none" />
+                    </div>
+                    <div id="upload-status" style="font-size:11px;color:var(--dev-cyan);margin-top:6px;"></div>
                 </div>
 
                 <div class="meta-section">
@@ -220,6 +234,56 @@ public enum WebDashboardHTML {
                         assistantBubble.appendChild(note);
                     }
                 }
+                const dropZone = document.getElementById('drop-zone');
+                const fileInput = document.getElementById('gguf-file');
+                const uploadStatus = document.getElementById('upload-status');
+                dropZone.addEventListener('click', () => fileInput.click());
+                dropZone.addEventListener('dragover', (e) => { e.preventDefault(); dropZone.style.borderColor = 'var(--dev-cyan)'; });
+                dropZone.addEventListener('dragleave', () => { dropZone.style.borderColor = 'var(--border-subtle)'; });
+                dropZone.addEventListener('drop', (e) => {
+                    e.preventDefault();
+                    dropZone.style.borderColor = 'var(--border-subtle)';
+                    if (e.dataTransfer.files.length) uploadGGUF(e.dataTransfer.files[0]);
+                });
+                fileInput.addEventListener('change', () => {
+                    if (fileInput.files.length) uploadGGUF(fileInput.files[0]);
+                });
+                function uploadGGUF(file) {
+                    if (!file.name.toLowerCase().endsWith('.gguf')) {
+                        uploadStatus.textContent = 'Select a .gguf file';
+                        return;
+                    }
+                    const xhr = new XMLHttpRequest();
+                    xhr.open('PUT', '/api/upload/' + encodeURIComponent(file.name), true);
+                    const key = localStorage.getItem('poApiKey') || '';
+                    if (key) xhr.setRequestHeader('Authorization', 'Bearer ' + key);
+                    xhr.upload.onprogress = (e) => {
+                        if (e.lengthComputable) {
+                            const pct = Math.round((e.loaded / e.total) * 100);
+                            uploadStatus.textContent = 'Uploading ' + file.name + ': ' + pct + '%';
+                        }
+                    };
+                    xhr.onload = () => {
+                        uploadStatus.textContent = xhr.status < 300 ? ('Uploaded ' + file.name) : ('Upload error ' + xhr.status);
+                    };
+                    xhr.onerror = () => { uploadStatus.textContent = 'Upload failed'; };
+                    xhr.send(file);
+                }
+                async function pollPs() {
+                    try {
+                        const headers = {};
+                        const key = localStorage.getItem('poApiKey') || '';
+                        if (key) headers['Authorization'] = 'Bearer ' + key;
+                        const r = await fetch('/api/ps', { headers });
+                        if (!r.ok) return;
+                        const ps = await r.json();
+                        document.getElementById('ps-model').textContent = ps.model || 'no-model-loaded';
+                        document.getElementById('ps-telemetry').textContent =
+                            ps.tps.toFixed(1) + ' t/s · KV ' + ps.kv_used_tokens + '/' + ps.kv_max_tokens + ' · ' + ps.thermal_state;
+                    } catch (_) {}
+                }
+                setInterval(pollPs, 2000);
+                pollPs();
             </script>
         </body>
         </html>

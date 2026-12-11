@@ -10,6 +10,7 @@ public struct DashboardBentoView: View {
 
     @State private var showingNightstand = false
     @State private var showingSettings = false
+    @State private var showingKVControl = false
     @State private var showingQRConnect = false
     @State private var copyNotification: String? = nil
     @State private var reloadingForContext: Bool = false
@@ -71,6 +72,9 @@ public struct DashboardBentoView: View {
         }
         .sheet(isPresented: $showingSettings) {
             AdvancedSettingsView()
+        }
+        .sheet(isPresented: $showingKVControl) {
+            KVCacheControlView()
         }
         .sheet(isPresented: $showingQRConnect) {
             QRConnectSheet(endpointURL: server.apiEndpointURL, hostname: config.serverHostname)
@@ -286,18 +290,12 @@ public struct DashboardBentoView: View {
     /// The window is fixed when llama_init_from_model runs, so a slider move
     /// without a reload would silently do nothing.
     private func reloadModelForContext() async {
-        let name = await LlamaEngine.shared.activeModelName
-        let dir = ModelDownloader.shared.getModelsDirectory()
-        let path = dir.appendingPathComponent(name).path
-        guard FileManager.default.fileExists(atPath: path) else {
-            await MainActor.run {
-                reloadingForContext = false
-                contextReloadError = "Model file not found on disk. Load it again from the Models tab."
-            }
-            return
-        }
         do {
-            try await LlamaEngine.shared.loadModel(path: path, targetContext: config.contextWindowTokens)
+            try await LlamaEngine.shared.reconfigureContext(
+                targetContext: config.contextWindowTokens,
+                kvK: config.kvQuantK,
+                kvV: config.kvQuantV
+            )
             await MainActor.run {
                 reloadingForContext = false
                 contextReloadError = nil
@@ -314,10 +312,16 @@ public struct DashboardBentoView: View {
     private var modelContextHUD: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("CONTEXT ALLOCATION")
+                Text("CONTEXT & KV CACHE")
                     .font(.system(size: 10, weight: .black, design: .monospaced))
                     .foregroundColor(PocketTheme.textMuted)
                 Spacer()
+                Button("KV Control") {
+                    showingKVControl = true
+                }
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundColor(PocketTheme.devCyan)
+                .padding(.trailing, 6)
                 Text("\(config.contextWindowTokens) Tokens")
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
                     .foregroundColor(PocketTheme.devCyan)
@@ -362,7 +366,7 @@ public struct DashboardBentoView: View {
             }
 
             HStack {
-                Text("Safe Max: \(config.maxSafeContextTokens) tokens")
+                Text("Max Safe: \(config.maxSafeContextTokens) · K:\(config.kvQuantK.uppercased()) V:\(config.kvQuantV.uppercased())")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(PocketTheme.textSecondary)
                 Spacer()

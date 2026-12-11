@@ -5,7 +5,27 @@ import Darwin
 public final class MemoryScavenger: @unchecked Sendable {
     public static let shared = MemoryScavenger()
 
+    private var pressureSource: DispatchSourceMemoryPressure?
+
     private init() {}
+
+    public func startPressureMonitoring(
+        onWarning: @escaping @Sendable () -> Void,
+        onCritical: @escaping @Sendable () -> Void
+    ) {
+        pressureSource?.cancel()
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler {
+            let events = source.data
+            if events.contains(.critical) {
+                onCritical()
+            } else if events.contains(.warning) {
+                onWarning()
+            }
+        }
+        source.resume()
+        pressureSource = source
+    }
 
     /// Memory available to this process, straight from the kernel.
     ///

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import llama
 
 public struct InferenceConfig: Sendable {
@@ -9,6 +10,7 @@ public struct InferenceConfig: Sendable {
     public var maxTokens: Int = 2048
     public var returnLogprobs: Bool = false
     public var stopTokens: [String] = []
+    public var seed: UInt32? = nil
 
     public init() {}
 
@@ -76,16 +78,33 @@ public actor LlamaEngine {
     /// Prompt and completion token counts from the most recent generation.
     public var lastUsage: (prompt: Int, completion: Int) { (lastPromptTokens, lastCompletionTokens) }
     private var lastCompletionTokens = 0
-    private var cancelRequested = false
+    private let cancelLock = OSAllocatedUnfairLock(initialState: false)
+    private var cachedTokens: [Int] = []
+    private var waitQueue: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+    private let maxQueueDepth = 8
     public var isBusy: Bool { isGenerating }
 
-    /// Stops the current generation at the next token boundary.
-    public func cancelGeneration() {
-        markCancelled()
+    /// Stops the current generation at the next token boundary without waiting on the actor.
+    nonisolated public func cancelGeneration() {
+        cancelLock.withLock { $0 = true }
     }
 
-    private func markCancelled() {
-        cancelRequested = true
+    nonisolated private var isCancelRequested: Bool {
+        cancelLock.withLock { $0 }
+    }
+
+    private func resetCancelFlag() {
+        cancelLock.withLock { $0 = false }
+    }
+
+    public func clearPrefixCache() {
+        cachedTokens.removeAll()
+        if let ctx {
+            llama_memory_clear(llama_get_memory(ctx), true)
+        }
+        DispatchQueue.main.async {
+            TelemetryManager.shared.kvUsedTokens = 0
+        }
     }
     public var contextSize: Int { activeContextSize }
 
@@ -164,45 +183,22 @@ public actor LlamaEngine {
                 + "but only \(availableNow / (1024 * 1024)) MB is free. Reduce the context or use a smaller model."])
         }
 
-        var cparams = llama_context_default_params()
-        cparams.n_ctx = UInt32(ctxTokens)
-
-        // Prefill batch was displayed in Engine Configuration but never applied.
-        // n_ubatch is the physical GPU batch: a floor of 512 keeps the Metal
-        // pipeline full instead of submitting small work and idling the GPU.
-        // llama.cpp requires n_ubatch <= n_batch, so the clamp is load-bearing:
-        // without it, picking 512 in the settings produced n_ubatch 1024 against
-        // n_batch 512 and the context failed to initialise.
-        let sizes = ContextSizing.batchSizes(prefillBatch: ConfigEngine.shared.prefillBatchSize)
-        cparams.n_batch = UInt32(sizes.batch)
-        cparams.n_ubatch = UInt32(sizes.ubatch)
-
-        // Full GPU offload. These three were never set, so whether the KV-cache
-        // ops and the host-side tensor ops ran on the GPU depended entirely on
-        // the library default. offload_kqv keeps the whole cache on the Metal
-        // device instead of copying it back per token, and op_offload moves the
-        // remaining host tensor work onto the GPU as well.
-        cparams.offload_kqv = true
-        cparams.op_offload = true
-        // AUTO lets the library pick Flash Attention only when the head dim is
-        // supported; forcing it on breaks unsupported shapes.
-        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO
-        // The thermal governor's cap now actually applies, so the thread count the
-        // dashboard reports is the one the context runs with.
-        let threads = ContextSizing.effectiveThreads(
-            configured: ConfigEngine.shared.threadCount,
-            thermalCap: ThermalGovernor.shared.activeThreadCount
+        let sizes = ContextSizing.cappedUbatch(
+            requested: ConfigEngine.shared.prefillBatchSize,
+            availableMemoryBytes: MemoryScavenger.shared.availableMemoryOrNil(),
+            modelFileSizeBytes: fileSize
         )
-        cparams.n_threads = Int32(threads)
-        cparams.n_threads_batch = Int32(threads)
+        let reqK = ConfigEngine.shared.kvQuantK
+        let reqV = ConfigEngine.shared.kvQuantV
 
-        // Apply the chosen KV cache quantisation. Leaving this at the f16 default
-        // is what the "q4_0" recommendation was meant to avoid, but it was never
-        // passed through, so the setting did nothing.
-        cparams.type_k = Self.ggmlType(forKVQuant: ConfigEngine.shared.kvQuantization)
-        cparams.type_v = cparams.type_k
-
-        guard let c = llama_init_from_model(m, cparams) else {
+        guard let created = Self.createContextWithFallback(
+            model: m,
+            requestedCtx: ctxTokens,
+            typeK: reqK,
+            typeV: reqV,
+            batch: sizes.batch,
+            ubatch: sizes.ubatch
+        ) else {
             llama_model_free(m)
             throw LlamaEngineError.contextInitFailed(
             "llama_init_from_model returned nonzero. The model may be truncated, "
@@ -210,16 +206,104 @@ public actor LlamaEngine {
         }
 
         model = m
-        ctx = c
+        ctx = created.ctx
         vocab = llama_model_get_vocab(m)
         loadedModelPath = path
-        activeContextSize = ctxTokens
+        activeContextSize = created.actualCtx
+        cachedTokens.removeAll()
 
-        ConfigEngine.shared.updateForLoadedModel(model: m, modelFileSize: fileSize, loadedContext: ctxTokens)
+        let fileName = (path as NSString).lastPathComponent
+        ConfigEngine.shared.updateForLoadedModel(model: m, modelFileSize: fileSize, loadedContext: created.actualCtx, fileName: fileName)
+        let actK = created.actualK
+        let actV = created.actualV
+        let actCtx = created.actualCtx
+        DispatchQueue.main.async {
+            TelemetryManager.shared.kvMaxTokens = actCtx
+            TelemetryManager.shared.kvUsedTokens = 0
+            TelemetryManager.shared.kvQuantK = actK
+            TelemetryManager.shared.kvQuantV = actV
+        }
 
         // Remember this choice so the next launch restores the model the user
         // actually had loaded rather than an arbitrary one from the folder.
-        UserDefaults.standard.set((path as NSString).lastPathComponent, forKey: "poLastLoadedModel")
+        UserDefaults.standard.set(fileName, forKey: "poLastLoadedModel")
+    }
+
+    /// Hot-swaps only the KV context while keeping mmapped model weights resident.
+    public func reconfigureContext(targetContext: Int, kvK: String, kvV: String) async throws {
+        guard let m = model, !loadedModelPath.isEmpty else { throw LlamaEngineError.notLoaded }
+        guard !isGenerating else { throw LlamaEngineError.busy }
+
+        if let c = ctx { llama_free(c); ctx = nil }
+        cachedTokens.removeAll()
+
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: loadedModelPath)[.size] as? UInt64) ?? 0
+        let sizes = ContextSizing.cappedUbatch(
+            requested: ConfigEngine.shared.prefillBatchSize,
+            availableMemoryBytes: MemoryScavenger.shared.availableMemoryOrNil(),
+            modelFileSizeBytes: fileSize
+        )
+        guard let created = Self.createContextWithFallback(
+            model: m,
+            requestedCtx: targetContext,
+            typeK: kvK,
+            typeV: kvV,
+            batch: sizes.batch,
+            ubatch: sizes.ubatch
+        ) else {
+            throw LlamaEngineError.contextInitFailed("Could not allocate context at \(targetContext) tokens.")
+        }
+
+        ctx = created.ctx
+        activeContextSize = created.actualCtx
+        let fileName = (loadedModelPath as NSString).lastPathComponent
+        ConfigEngine.shared.updateForLoadedModel(model: m, modelFileSize: fileSize, loadedContext: created.actualCtx, fileName: fileName)
+        let actK = created.actualK
+        let actV = created.actualV
+        let actCtx = created.actualCtx
+        DispatchQueue.main.async {
+            TelemetryManager.shared.kvMaxTokens = actCtx
+            TelemetryManager.shared.kvUsedTokens = 0
+            TelemetryManager.shared.kvQuantK = actK
+            TelemetryManager.shared.kvQuantV = actV
+        }
+    }
+
+    private static func createContextWithFallback(
+        model m: OpaquePointer,
+        requestedCtx: Int,
+        typeK: String,
+        typeV: String,
+        batch: Int,
+        ubatch: Int
+    ) -> (ctx: OpaquePointer, actualCtx: Int, actualK: String, actualV: String)? {
+        let candidates: [(Int, String, String)] = [
+            (requestedCtx, typeK, typeV),
+            (requestedCtx, typeK, "f16"),
+            (requestedCtx, "f16", "f16"),
+            (max(512, requestedCtx / 2), "f16", "f16")
+        ]
+        let threads = ContextSizing.effectiveThreads(
+            configured: ConfigEngine.shared.threadCount,
+            thermalCap: ThermalGovernor.shared.activeThreadCount
+        )
+        for (ctxSize, kq, vq) in candidates {
+            var cparams = llama_context_default_params()
+            cparams.n_ctx = UInt32(ctxSize)
+            cparams.n_batch = UInt32(batch)
+            cparams.n_ubatch = UInt32(ubatch)
+            cparams.offload_kqv = true
+            cparams.op_offload = true
+            cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO
+            cparams.n_threads = Int32(threads)
+            cparams.n_threads_batch = Int32(threads)
+            cparams.type_k = ggmlType(forKVQuant: kq)
+            cparams.type_v = ggmlType(forKVQuant: vq)
+            if let c = llama_init_from_model(m, cparams) {
+                return (c, ctxSize, kq, vq)
+            }
+        }
+        return nil
     }
 
     public func unloadModel() async {
@@ -227,6 +311,11 @@ public actor LlamaEngine {
         if let m = model { llama_model_free(m); model = nil }
         vocab = nil
         loadedModelPath = ""
+        cachedTokens.removeAll()
+        DispatchQueue.main.async {
+            TelemetryManager.shared.kvUsedTokens = 0
+            TelemetryManager.shared.kvMaxTokens = 0
+        }
         MemoryScavenger.shared.purgeAndScavengeRAM(aggressive: ConfigEngine.shared.enableAllocatorRelief)
     }
 
@@ -252,22 +341,75 @@ public actor LlamaEngine {
         )
     }
 
+    private func acquireGenerationSlot() async throws {
+        if !isGenerating {
+            isGenerating = true
+            return
+        }
+        guard waitQueue.count < maxQueueDepth else {
+            throw LlamaEngineError.busy
+        }
+        let id = UUID()
+        DispatchQueue.main.async {
+            TelemetryManager.shared.queueDepth = self.waitQueue.count + 1
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                waitQueue.append((id: id, continuation: cont))
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelQueuedRequest(id: id)
+            }
+        }
+        DispatchQueue.main.async {
+            TelemetryManager.shared.queueDepth = self.waitQueue.count
+        }
+    }
+
+    private func cancelQueuedRequest(id: UUID) {
+        if let idx = waitQueue.firstIndex(where: { $0.id == id }) {
+            let entry = waitQueue.remove(at: idx)
+            entry.continuation.resume(throwing: CancellationError())
+            DispatchQueue.main.async {
+                TelemetryManager.shared.queueDepth = self.waitQueue.count
+            }
+        }
+    }
+
+    private func releaseGenerationSlot() {
+        if !waitQueue.isEmpty {
+            let next = waitQueue.removeFirst()
+            DispatchQueue.main.async {
+                TelemetryManager.shared.queueDepth = self.waitQueue.count
+            }
+            next.continuation.resume()
+        } else {
+            isGenerating = false
+            DispatchQueue.main.async {
+                TelemetryManager.shared.queueDepth = 0
+            }
+        }
+    }
+
     public func streamInference(prompt: String, config: InferenceConfig = InferenceConfig()) -> AsyncThrowingStream<TokenDelta, Error> {
         AsyncThrowingStream { continuation in
             Task {
+                do {
+                    try await acquireGenerationSlot()
+                } catch {
+                    continuation.finish(throwing: error)
+                    return
+                }
+                defer { releaseGenerationSlot() }
+
                 guard let ctx, let model, let vocab else {
                     continuation.finish(throwing: LlamaEngineError.notLoaded)
                     return
                 }
-                guard !isGenerating else {
-                    continuation.finish(throwing: LlamaEngineError.busy)
-                    return
-                }
-                isGenerating = true
-                cancelRequested = false
+                resetCancelFlag()
                 lastPromptTokens = 0
                 lastCompletionTokens = 0
-                defer { isGenerating = false }
 
                 do {
                     try await generate(
@@ -285,17 +427,8 @@ public actor LlamaEngine {
                 }
                 continuation.finish()
             }
-            // A dropped client cancels the decode loop deterministically via the
-            // cancelRequested flag, which both the prefill and decode loops check.
-            //
-            // This closure must NOT capture `task`. The task's body holds the
-            // continuation, the continuation holds this closure, so capturing the
-            // task closed a cycle: every request leaked its Task along with the
-            // prompt, config and actor references it captured. The flag alone ends
-            // the stream within one token, and onTermination is a non-isolated
-            // @Sendable closure, so the actor state is hopped onto explicitly.
-            continuation.onTermination = { _ in
-                Task { [weak self] in await self?.markCancelled() }
+            continuation.onTermination = { [weak self] _ in
+                self?.cancelGeneration()
             }
         }
     }
@@ -342,20 +475,45 @@ public actor LlamaEngine {
             n = Int32(trimmed.count)
         }
 
-        llama_memory_clear(llama_get_memory(ctx), true)
+        let newTokensInt = tokens.prefix(Int(n)).map { Int($0) }
+        var lcp = 0
+        let mem = llama_get_memory(ctx)
+        if ConfigEngine.shared.enablePrefixCache, !cachedTokens.isEmpty {
+            lcp = PrefixCache.commonPrefixLength(cachedTokens, newTokensInt)
+            if lcp >= newTokensInt.count && lcp > 0 {
+                lcp = newTokensInt.count - 1
+            }
+            if lcp > 0 {
+                _ = llama_memory_seq_rm(mem, 0, Int32(lcp), -1)
+                DispatchQueue.main.async {
+                    TelemetryManager.shared.prefixCacheHits += 1
+                }
+            } else {
+                llama_memory_clear(mem, true)
+            }
+        } else {
+            llama_memory_clear(mem, true)
+        }
         lastPromptTokens = Int(n)
+        let promptUsed = Int(n)
+        DispatchQueue.main.async {
+            TelemetryManager.shared.kvUsedTokens = promptUsed
+        }
 
-        var i = 0
-        // Submit the exact batch the context was created with. This was hardcoded
-        // to 512, so the prefill-batch setting had no effect on anything.
+        var i = lcp
         let ubatch = Int(ContextSizing.batchSizes(
             prefillBatch: ConfigEngine.shared.prefillBatchSize).ubatch)
         while i < Int(n) {
-            if Task.isCancelled || cancelRequested { return }
-            // Never exceed n_ubatch: llama_decode rejects a larger batch.
+            if Task.isCancelled || isCancelRequested {
+                cachedTokens.removeAll()
+                return
+            }
             let chunk = min(ubatch, Int(n) - i)
             let batch = llama_batch_get_one(&tokens[i], Int32(chunk))
-            if llama_decode(ctx, batch) != 0 { throw LlamaEngineError.decodeFailed }
+            if llama_decode(ctx, batch) != 0 {
+                cachedTokens.removeAll()
+                throw LlamaEngineError.decodeFailed
+            }
             i += chunk
         }
 
@@ -367,9 +525,16 @@ public actor LlamaEngine {
         llama_sampler_chain_add(chain, llama_sampler_init_top_p(config.topP, 1))
         llama_sampler_chain_add(chain, llama_sampler_init_min_p(config.minP, 1))
         llama_sampler_chain_add(chain, llama_sampler_init_temp(config.temperature))
-        llama_sampler_chain_add(chain, llama_sampler_init_dist(UInt32.random(in: 1...UInt32.max)))
+        let seed = config.seed ?? UInt32.random(in: 1...UInt32.max)
+        llama_sampler_chain_add(chain, llama_sampler_init_dist(seed))
 
         var produced = 0
+        var generatedTokensInt: [Int] = []
+        var ngramCache = NGramDrafting.Cache()
+        let useNGram = ConfigEngine.shared.enableNGramSpeculation && config.temperature <= 0.2
+        if useNGram {
+            NGramDrafting.update(&ngramCache, generated: newTokensInt, newTokenCount: newTokensInt.count)
+        }
         var full = ""
         var splitter = ReasoningSplitter()
         var utf8Buffer = PartialUTF8Decoder()
@@ -378,17 +543,110 @@ public actor LlamaEngine {
         var pieceBuf = [UInt8](repeating: 0, count: 256)
         var pieceBufCount = 0
 
-        while produced < config.maxTokens {
-            if Task.isCancelled || cancelRequested {
+        let maxAllowedNew = max(1, min(config.maxTokens, contextWindow - Int(n) - 1))
+        while produced < maxAllowedNew {
+            if Task.isCancelled || isCancelRequested {
                 lastCompletionTokens = produced
+        cachedTokens = newTokensInt + generatedTokensInt
+        let finalKV = Int(n) + produced
+        DispatchQueue.main.async { TelemetryManager.shared.kvUsedTokens = finalKV }
+                cachedTokens = newTokensInt + generatedTokensInt
                 return
             }
 
             await ThermalGovernor.shared.yieldIfThrottled()
 
+            // Speculative n-gram lookup when greedy/low-temp and thermally cool
+            if useNGram, !ThermalGovernor.shared.isThrottled {
+                let history = newTokensInt + generatedTokensInt
+                let drafts = NGramDrafting.draft(generated: history, alreadyDrafted: [], cache: ngramCache, maxDraft: 4)
+                if !drafts.isEmpty, produced + drafts.count + 1 < maxAllowedNew {
+                    var draftBatch = llama_batch_init(Int32(drafts.count + 1), 0, 1)
+                    defer { llama_batch_free(draftBatch) }
+                    // Verify drafts + bonus slot
+                    draftBatch.n_tokens = Int32(drafts.count)
+                    for dIdx in 0..<drafts.count {
+                        draftBatch.token?[dIdx] = Int32(drafts[dIdx])
+                        draftBatch.pos?[dIdx] = Int32(Int(n) + produced + dIdx)
+                        draftBatch.n_seq_id?[dIdx] = 1
+                        draftBatch.seq_id?[dIdx]?[0] = 0
+                        draftBatch.logits?[dIdx] = 1
+                    }
+                    // Wait: first sample the token from the *previous* position (-1)
+                    let firstId = llama_sampler_sample(chain, ctx, -1)
+                    if llama_vocab_is_eog(vocab, firstId) { break }
+                    if Int(firstId) == drafts[0], llama_decode(ctx, draftBatch) == 0 {
+                        llama_sampler_accept(chain, firstId)
+                        generatedTokensInt.append(Int(firstId))
+                        produced += 1
+                        var accepted = 1
+                        for dIdx in 1..<drafts.count {
+                            let sampled = llama_sampler_sample(chain, ctx, Int32(dIdx - 1))
+                            if llama_vocab_is_eog(vocab, sampled) || Int(sampled) != drafts[dIdx] {
+                                break
+                            }
+                            llama_sampler_accept(chain, sampled)
+                            generatedTokensInt.append(Int(sampled))
+                            produced += 1
+                            accepted += 1
+                        }
+                        if accepted < drafts.count {
+                            _ = llama_memory_seq_rm(mem, 0, Int32(Int(n) + produced), -1)
+                        }
+                        // Emit pieces for all accepted tokens
+                        for tok in generatedTokensInt.suffix(accepted) {
+                            let pLen = pieceBuf.withUnsafeMutableBytes { raw -> Int in
+                                guard let base = raw.baseAddress?.assumingMemoryBound(to: CChar.self) else { return 0 }
+                                return Int(llama_token_to_piece(vocab, Int32(tok), base, Int32(raw.count), 0, false))
+                            }
+                            if pLen > 0 {
+                                utf8Buffer.append(contentsOf: pieceBuf[0..<pLen])
+                                let piece = utf8Buffer.drainDecodable()
+                                if !piece.isEmpty {
+                                    full += piece
+                                    let parts = splitter.push(piece)
+                                    if !parts.text.isEmpty || parts.reasoning != nil {
+                                        continuation.yield(TokenDelta(
+                                            text: parts.text,
+                                            reasoningText: parts.reasoning,
+                                            isThinking: parts.isThinking,
+                                            isFinished: false
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                        NGramDrafting.update(&ngramCache, generated: newTokensInt + generatedTokensInt, newTokenCount: accepted)
+                        let usedNow = Int(n) + produced
+                        DispatchQueue.main.async { TelemetryManager.shared.kvUsedTokens = usedNow }
+                        if let stop = StopMatching.match(full, stopTokens: config.stopTokens) {
+                            let trimmed = String(full.dropLast(stop.count))
+                            let finalSplit = ReasoningSplitter().replay(trimmed)
+                            lastCompletionTokens = produced
+        cachedTokens = newTokensInt + generatedTokensInt
+        let finalKV = Int(n) + produced
+        DispatchQueue.main.async { TelemetryManager.shared.kvUsedTokens = finalKV }
+                            cachedTokens = newTokensInt + generatedTokensInt
+                            continuation.yield(TokenDelta(
+                                text: finalSplit.text,
+                                reasoningText: finalSplit.reasoning,
+                                isThinking: finalSplit.isThinking,
+                                isFinished: true
+                            ))
+                            return
+                        }
+                        continue
+                    }
+                }
+            }
+
             let id = llama_sampler_sample(chain, ctx, -1)
             if llama_vocab_is_eog(vocab, id) { break }
             llama_sampler_accept(chain, id)
+            generatedTokensInt.append(Int(id))
+            if useNGram {
+                NGramDrafting.update(&ngramCache, generated: newTokensInt + generatedTokensInt, newTokenCount: 1)
+            }
 
             // Decode straight into the reusable buffer. The previous form also
             // allocated a second array per token to convert CChar to UInt8.
@@ -432,8 +690,15 @@ public actor LlamaEngine {
 
             var next = id
             let batch = llama_batch_get_one(&next, 1)
-            if llama_decode(ctx, batch) != 0 { throw LlamaEngineError.decodeFailed }
+            if llama_decode(ctx, batch) != 0 {
+                cachedTokens.removeAll()
+                throw LlamaEngineError.decodeFailed
+            }
             produced += 1
+            let usedNow = Int(n) + produced
+            if produced % 4 == 0 {
+                DispatchQueue.main.async { TelemetryManager.shared.kvUsedTokens = usedNow }
+            }
 
             guard !piece.isEmpty else { continue }
 
@@ -442,6 +707,9 @@ public actor LlamaEngine {
                 let trimmed = String(full.dropLast(stop.count))
                 let finalSplit = ReasoningSplitter().replay(trimmed)
                 lastCompletionTokens = produced
+        cachedTokens = newTokensInt + generatedTokensInt
+        let finalKV = Int(n) + produced
+        DispatchQueue.main.async { TelemetryManager.shared.kvUsedTokens = finalKV }
                 continuation.yield(TokenDelta(
                     text: finalSplit.text,
                     reasoningText: finalSplit.reasoning,
@@ -463,6 +731,9 @@ public actor LlamaEngine {
         }
 
         lastCompletionTokens = produced
+        cachedTokens = newTokensInt + generatedTokensInt
+        let finalKV = Int(n) + produced
+        DispatchQueue.main.async { TelemetryManager.shared.kvUsedTokens = finalKV }
 
         let tail = splitter.flush()
         continuation.yield(TokenDelta(

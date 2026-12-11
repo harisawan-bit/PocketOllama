@@ -39,7 +39,7 @@ public final class RequestLogger: ObservableObject, @unchecked Sendable {
     public static let shared = RequestLogger()
 
     @Published public private(set) var recentLogs: [LogEntry] = []
-    private let maxEntries = 50
+    private let maxEntries = 500
 
     private init() {}
 

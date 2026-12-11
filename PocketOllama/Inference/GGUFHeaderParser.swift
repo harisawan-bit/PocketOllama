@@ -12,6 +12,41 @@ public struct GGUFMetadata: Sendable, GGUFBudgetFields {
     public let headCount: Int
     public let fileSizeBytes: UInt64
     public let estimatedParamCountBillion: Double
+    public let keyLength: Int?
+    public let valueLength: Int?
+    public let perLayerHeadCountKV: [Int]?
+    public let slidingWindow: Int?
+    public let slidingWindowPattern: Int?
+
+    public init(
+        architecture: String,
+        contextLengthTrained: Int,
+        layerCount: Int,
+        embeddingLength: Int,
+        headCountKV: Int,
+        headCount: Int,
+        fileSizeBytes: UInt64,
+        estimatedParamCountBillion: Double,
+        keyLength: Int? = nil,
+        valueLength: Int? = nil,
+        perLayerHeadCountKV: [Int]? = nil,
+        slidingWindow: Int? = nil,
+        slidingWindowPattern: Int? = nil
+    ) {
+        self.architecture = architecture
+        self.contextLengthTrained = contextLengthTrained
+        self.layerCount = layerCount
+        self.embeddingLength = embeddingLength
+        self.headCountKV = headCountKV
+        self.headCount = headCount
+        self.fileSizeBytes = fileSizeBytes
+        self.estimatedParamCountBillion = estimatedParamCountBillion
+        self.keyLength = keyLength
+        self.valueLength = valueLength
+        self.perLayerHeadCountKV = perLayerHeadCountKV
+        self.slidingWindow = slidingWindow
+        self.slidingWindowPattern = slidingWindowPattern
+    }
 }
 
 public final class GGUFHeaderParser: @unchecked Sendable {
@@ -64,6 +99,11 @@ public final class GGUFHeaderParser: @unchecked Sendable {
         var embedDim = 0
         var kvHeads = 0
         var attnHeads = 0
+        var keyLength: Int?
+        var valueLength: Int?
+        var perLayerKVHeads: [Int]?
+        var slidingWindow: Int?
+        var slidingWindowPattern: Int?
 
         for _ in 0..<min(kvCount, 16384) {
             guard let keyLen = read(UInt64.self), keyLen <= 512,
@@ -84,6 +124,10 @@ public final class GGUFHeaderParser: @unchecked Sendable {
                 if key.hasSuffix(".attention.head_count") { attnHeads = v }
                 if key.hasSuffix(".embedding_length") { embedDim = v }
                 if key.hasSuffix(".attention.head_count_kv") { kvHeads = v }
+                if key.hasSuffix(".attention.key_length") { keyLength = v }
+                if key.hasSuffix(".attention.value_length") { valueLength = v }
+                if key.hasSuffix(".attention.sliding_window") { slidingWindow = v }
+                if key.hasSuffix(".attention.sliding_window_pattern") { slidingWindowPattern = v }
             case 10: _ = read(Int32.self)
             case 11: _ = read(UInt64.self)
             case 12: _ = read(Int64.self)
@@ -91,7 +135,17 @@ public final class GGUFHeaderParser: @unchecked Sendable {
             case 14: _ = readDouble()
             case 15:  // ARRAY
                 guard let arrType = read(UInt32.self), let arrLen = read(UInt64.self) else { break }
-                skipArray(handle: handle, elementType: arrType, count: arrLen)
+                if key.hasSuffix(".attention.head_count_kv"), arrType == 9, arrLen > 0, arrLen <= 512 {
+                    var arr: [Int] = []
+                    arr.reserveCapacity(Int(arrLen))
+                    for _ in 0..<arrLen {
+                        arr.append(Int(read(UInt32.self) ?? 0))
+                    }
+                    perLayerKVHeads = arr
+                    if let maxKV = arr.max(), maxKV > 0 { kvHeads = maxKV }
+                } else {
+                    skipArray(handle: handle, elementType: arrType, count: arrLen)
+                }
             default:
                 break
             }
@@ -115,7 +169,12 @@ public final class GGUFHeaderParser: @unchecked Sendable {
             headCountKV: kvHeads,
             headCount: attnHeads,
             fileSizeBytes: fileSize,
-            estimatedParamCountBillion: params
+            estimatedParamCountBillion: params,
+            keyLength: keyLength,
+            valueLength: valueLength,
+            perLayerHeadCountKV: perLayerKVHeads,
+            slidingWindow: slidingWindow,
+            slidingWindowPattern: slidingWindowPattern
         )
     }
 
@@ -149,13 +208,31 @@ public final class GGUFHeaderParser: @unchecked Sendable {
         return d.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
     }
 
+    /// Quick magic check for uploaded or imported files.
+    public func isValidGGUFHeader(at path: String) -> Bool {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 4), data.count == 4 else { return false }
+        let magic = data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+        return magic == 0x46554747
+    }
+
     /// Calculates KV-cache memory bytes required for a given context token count
     public func calculateKVCacheBytes(
         metadata: GGUFMetadata,
         contextTokens: Int,
         kvQuant: String = "q4_0"
     ) -> UInt64 {
-        ModelBudget.kvCacheBytes(metadata: metadata, contextTokens: contextTokens, kvQuant: kvQuant)
+        ModelBudget.exactKVCacheBytes(metadata: metadata, contextTokens: contextTokens, typeK: kvQuant, typeV: kvQuant)
+    }
+
+    public func calculateKVCacheBytes(
+        metadata: GGUFMetadata,
+        contextTokens: Int,
+        typeK: String,
+        typeV: String
+    ) -> UInt64 {
+        ModelBudget.exactKVCacheBytes(metadata: metadata, contextTokens: contextTokens, typeK: typeK, typeV: typeV)
     }
 
     /// Calculates maximum safe context tokens before hitting iOS process memory limits

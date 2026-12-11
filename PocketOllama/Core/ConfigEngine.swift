@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Metal
 import llama
 
 public enum SamplingPreset: String, CaseIterable, Identifiable {
@@ -25,8 +26,13 @@ public final class ConfigEngine: ObservableObject, @unchecked Sendable {
     // MARK: - User-Adjustable Settings (with Defaults)
     @Published public var contextWindowTokens: Int = 16384
     @Published public var kvQuantization: String = "q4_0"
+    @Published public var kvQuantK: String = "q8_0"
+    @Published public var kvQuantV: String = "q8_0"
+    @Published public var allowKVBudgetOverride: Bool = false
+    @Published public var enablePrefixCache: Bool = true
+    @Published public var enableNGramSpeculation: Bool = true
     @Published public var threadCount: Int = 4
-    @Published public var prefillBatchSize: Int = 256
+    @Published public var prefillBatchSize: Int = 512
     @Published public var thermalProfile: ThermalProfile = .balanced
     
     // Sampling Parameters
@@ -54,9 +60,11 @@ public final class ConfigEngine: ObservableObject, @unchecked Sendable {
     @Published public private(set) var recommendedKVQuant: String = "q4_0"
     @Published public private(set) var recommendedThreads: Int = 4
     @Published public private(set) var estimatedKVRAMMB: Double = 0.0
+    @Published public private(set) var latestKVBreakdown: KVBudgetBreakdown?
+    @Published public private(set) var activeModelFileName: String = ""
 
     private var cancellables = Set<AnyCancellable>()
-    private var lastKnownMetadata: GGUFMetadata?
+    public private(set) var lastKnownMetadata: GGUFMetadata?
     /// True once the user moves the context control, so a model download stops
     /// overriding it.
     public var userHasChosenContext = false
@@ -65,13 +73,18 @@ public final class ConfigEngine: ObservableObject, @unchecked Sendable {
         let hw = HardwareAutoTuner.shared.detectProfile()
         self.threadCount = hw.optimalThreadCount
         self.recommendedThreads = hw.optimalThreadCount
+        let initialKV = hw.defaultKVQuant == "q4_0" ? "q8_0" : hw.defaultKVQuant
         self.kvQuantization = hw.defaultKVQuant
+        self.kvQuantK = initialKV
+        self.kvQuantV = hw.defaultKVQuant
         self.recommendedKVQuant = hw.defaultKVQuant
 
         // Recompute recommendations on changes
-        $contextWindowTokens.combineLatest($kvQuantization)
-            .sink { [weak self] (ctx, kv) in
-                self?.recalculateKVMemory(context: ctx, kvQuant: kv)
+        $contextWindowTokens.combineLatest($kvQuantK, $kvQuantV)
+            .sink { [weak self] (ctx, k, v) in
+                guard let self else { return }
+                self.kvQuantization = k
+                self.recalculateKVMemory(context: ctx, kvK: k, kvV: v)
             }
             .store(in: &cancellables)
 
@@ -86,49 +99,38 @@ public final class ConfigEngine: ObservableObject, @unchecked Sendable {
 
     /// Updates dynamic recommendations based on newly inspected or loaded model
     public func updateForModel(metadata: GGUFMetadata) {
-        let hw = HardwareAutoTuner.shared.detectProfile()
-        let maxSafe = GGUFHeaderParser.shared.calculateMaxSafeContext(
+        let usable = effectiveUsableBudgetBytes()
+        let breakdown = ModelBudget.analyzeKVBudget(
             metadata: metadata,
-            usableProcessRAMBytes: hw.maxSafeRAMLimitBytes,
-            kvQuant: self.kvQuantization
+            requestedContext: self.contextWindowTokens,
+            usableProcessRAMBytes: usable,
+            typeK: self.kvQuantK,
+            typeV: self.kvQuantV
         )
+        let maxSafe = breakdown.maxAffordableContext
 
         DispatchQueue.main.async {
             self.maxSafeContextTokens = maxSafe
-            
-            // Suggest generous safe default (e.g. 50% of maximum or up to 64k/128k)
-            if metadata.estimatedParamCountBillion <= 0.6 {
-                self.recommendedContextTokens = min(maxSafe, 65536)
-            } else if metadata.estimatedParamCountBillion <= 1.8 {
-                self.recommendedContextTokens = min(maxSafe, 32768)
-            } else if metadata.estimatedParamCountBillion <= 4.0 {
-                self.recommendedContextTokens = min(maxSafe, 16384)
-            } else {
-                self.recommendedContextTokens = min(maxSafe, 8192)
-            }
-
+            self.recommendedContextTokens = breakdown.maxBalancedContext
             self.lastKnownMetadata = metadata
-            // Choose the KV quantisation for THIS model at THIS context: quality
-            // where there is room, memory where there is not. Previously it stayed
-            // whatever the device table suggested regardless of the model.
             let quant = GGUFHeaderParser.shared.recommendKVQuant(
                 metadata: metadata,
                 desiredContext: self.recommendedContextTokens,
-                usableProcessRAMBytes: hw.maxSafeRAMLimitBytes
+                usableProcessRAMBytes: usable
             )
             self.kvQuantization = quant
             self.recommendedKVQuant = quant
-            // Do not move a context the user already set. A download completing
-            // silently overwrote their choice.
             if !self.userHasChosenContext {
+                self.kvQuantK = quant == "q4_0" ? "q8_0" : quant
+                self.kvQuantV = quant
                 self.contextWindowTokens = self.recommendedContextTokens
             }
-            self.recalculateKVMemory(context: self.contextWindowTokens, kvQuant: self.kvQuantization, meta: metadata)
+            self.recalculateKVMemory(context: self.contextWindowTokens, kvK: self.kvQuantK, kvV: self.kvQuantV, meta: metadata)
         }
     }
 
     /// Updates dynamic recommendations from a loaded llama_model (authoritative metadata)
-    public func updateForLoadedModel(model: OpaquePointer, modelFileSize: UInt64, loadedContext: Int) {
+    public func updateForLoadedModel(model: OpaquePointer, modelFileSize: UInt64, loadedContext: Int, fileName: String = "") {
         let nCtxTrain = Int(llama_model_n_ctx_train(model))
         let nLayers = Int(llama_model_n_layer(model))
         let nEmbd = Int(llama_model_n_embd(model))
@@ -139,6 +141,8 @@ public final class ConfigEngine: ObservableObject, @unchecked Sendable {
         llama_model_desc(model, &buf, 256)
         let desc = String(cString: buf)
 
+        // Preserve any extended header fields (keyLength, valueLength, SWA) if already parsed
+        let existing = lastKnownMetadata
         let meta = GGUFMetadata(
             architecture: Self.archFromDesc(desc),
             contextLengthTrained: nCtxTrain,
@@ -147,33 +151,67 @@ public final class ConfigEngine: ObservableObject, @unchecked Sendable {
             headCountKV: nHeadKV,
             headCount: nHead,
             fileSizeBytes: modelFileSize,
-            estimatedParamCountBillion: 12.0 * Double(nEmbd) * Double(nEmbd) * Double(nLayers) / 1_000_000_000.0
+            estimatedParamCountBillion: 12.0 * Double(nEmbd) * Double(nEmbd) * Double(nLayers) / 1_000_000_000.0,
+            keyLength: existing?.keyLength,
+            valueLength: existing?.valueLength,
+            perLayerHeadCountKV: existing?.perLayerHeadCountKV,
+            slidingWindow: existing?.slidingWindow,
+            slidingWindowPattern: existing?.slidingWindowPattern
         )
 
-        let hw = HardwareAutoTuner.shared.detectProfile()
-        let maxSafe = GGUFHeaderParser.shared.calculateMaxSafeContext(
+        let usable = effectiveUsableBudgetBytes()
+        let breakdown = ModelBudget.analyzeKVBudget(
             metadata: meta,
-            usableProcessRAMBytes: hw.maxSafeRAMLimitBytes,
-            kvQuant: self.kvQuantization
+            requestedContext: loadedContext,
+            usableProcessRAMBytes: usable,
+            typeK: self.kvQuantK,
+            typeV: self.kvQuantV
         )
+        let maxSafe = breakdown.maxAffordableContext
 
         DispatchQueue.main.async {
+            if !fileName.isEmpty { self.activeModelFileName = fileName }
             self.maxSafeContextTokens = maxSafe
-            let params = meta.estimatedParamCountBillion
-            if params <= 0.6 {
-                self.recommendedContextTokens = min(maxSafe, 65536)
-            } else if params <= 1.8 {
-                self.recommendedContextTokens = min(maxSafe, 32768)
-            } else if params <= 4.0 {
-                self.recommendedContextTokens = min(maxSafe, 16384)
-            } else {
-                self.recommendedContextTokens = min(maxSafe, 8192)
-            }
-            // Do not clobber the live context: it was already fixed by
-            // llama_init_from_model. Report what is actually loaded.
+            self.recommendedContextTokens = breakdown.maxBalancedContext
             self.lastKnownMetadata = meta
             self.contextWindowTokens = loadedContext
-            self.recalculateKVMemory(context: loadedContext, kvQuant: self.kvQuantization, meta: meta)
+            self.latestKVBreakdown = breakdown
+            self.estimatedKVRAMMB = Double(breakdown.kvBytes) / (1024.0 * 1024.0)
+        }
+    }
+
+    public func effectiveUsableBudgetBytes() -> UInt64 {
+        let hw = HardwareAutoTuner.shared.detectProfile()
+        var budget = hw.maxSafeRAMLimitBytes
+        if let metalDev = MTLCreateSystemDefaultDevice() {
+            let metalCap = UInt64(Double(metalDev.recommendedMaxWorkingSetSize) * 0.90)
+            if metalCap > 0 { budget = min(budget, metalCap) }
+        }
+        return budget
+    }
+
+    public func savePerModelKVSettings(modelName: String) {
+        guard !modelName.isEmpty else { return }
+        let prefix = "poModelKV.\(modelName)."
+        UserDefaults.standard.set(contextWindowTokens, forKey: prefix + "ctx")
+        UserDefaults.standard.set(kvQuantK, forKey: prefix + "k")
+        UserDefaults.standard.set(kvQuantV, forKey: prefix + "v")
+    }
+
+    public func loadPerModelKVSettings(modelName: String) {
+        guard !modelName.isEmpty else { return }
+        let prefix = "poModelKV.\(modelName)."
+        let savedCtx = UserDefaults.standard.integer(forKey: prefix + "ctx")
+        let savedK = UserDefaults.standard.string(forKey: prefix + "k")
+        let savedV = UserDefaults.standard.string(forKey: prefix + "v")
+        DispatchQueue.main.async {
+            self.activeModelFileName = modelName
+            if let k = savedK, !k.isEmpty { self.kvQuantK = k }
+            if let v = savedV, !v.isEmpty { self.kvQuantV = v }
+            if savedCtx >= 512 {
+                self.userHasChosenContext = true
+                self.contextWindowTokens = savedCtx
+            }
         }
     }
 
@@ -215,12 +253,24 @@ public final class ConfigEngine: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func recalculateKVMemory(context: Int, kvQuant: String, meta: GGUFMetadata? = nil) {
-        // With nothing known, keep the last figure rather than reading a phantom
-        // path and publishing fallback numbers as if they were measurements.
+    private func recalculateKVMemory(context: Int, kvK: String? = nil, kvV: String? = nil, meta: GGUFMetadata? = nil) {
         guard let m = meta ?? lastKnownMetadata else { return }
-        let bytes = GGUFHeaderParser.shared.calculateKVCacheBytes(metadata: m, contextTokens: context, kvQuant: kvQuant)
-        let mb = Double(bytes) / (1024.0 * 1024.0)
-        DispatchQueue.main.async { self.estimatedKVRAMMB = mb }
+        let k = kvK ?? kvQuantK
+        let v = kvV ?? kvQuantV
+        let usable = effectiveUsableBudgetBytes()
+        let breakdown = ModelBudget.analyzeKVBudget(
+            metadata: m,
+            requestedContext: context,
+            usableProcessRAMBytes: usable,
+            typeK: k,
+            typeV: v
+        )
+        let mb = Double(breakdown.kvBytes) / (1024.0 * 1024.0)
+        DispatchQueue.main.async {
+            self.maxSafeContextTokens = breakdown.maxAffordableContext
+            self.recommendedContextTokens = breakdown.maxBalancedContext
+            self.latestKVBreakdown = breakdown
+            self.estimatedKVRAMMB = mb
+        }
     }
 }

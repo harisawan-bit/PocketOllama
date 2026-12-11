@@ -740,6 +740,55 @@ print("Speculative decoding")
               ContextSizing.effectiveThreads(configured: 6, thermalCap: 6) == 6)
         check("threads never reach zero",
               ContextSizing.effectiveThreads(configured: 0, thermalCap: 0) == 1)
+        check("stepContext256 floors to 256",
+              ContextSizing.stepContext256(1000) == 768 && ContextSizing.stepContext256(100) == 512)
+        do {
+            let capped = ContextSizing.cappedUbatch(requested: 1024, availableMemoryBytes: 1_000_000_000, modelFileSizeBytes: 500_000_000)
+            check("low memory caps ubatch to 512", capped.ubatch <= 512 && capped.ubatch <= capped.batch)
+        }
+
+        print("ExactKVBudget")
+        struct TestFields: GGUFBudgetFields {
+            var contextLengthTrained: Int
+            var layerCount: Int
+            var embeddingLength: Int
+            var headCount: Int
+            var headCountKV: Int
+            var fileSizeBytes: UInt64
+            var keyLength: Int?
+            var valueLength: Int?
+            var perLayerHeadCountKV: [Int]?
+            var slidingWindow: Int?
+            var slidingWindowPattern: Int?
+        }
+        do {
+            let qwen3 = TestFields(
+                contextLengthTrained: 32768, layerCount: 36, embeddingLength: 2560,
+                headCount: 32, headCountKV: 8, fileSizeBytes: 2_500_000_000,
+                keyLength: 128, valueLength: 128
+            )
+            let kvBytes = ModelBudget.exactKVCacheBytes(metadata: qwen3, contextTokens: 1024, typeK: "f16", typeV: "f16")
+            // 36 * 8 * (128*2 + 128*2) * 1024 = 150_994_944
+            check("Qwen3 explicit keyLength=128 used instead of 2560/32=80", kvBytes == 150_994_944)
+
+            let mixed = ModelBudget.exactKVCacheBytes(metadata: qwen3, contextTokens: 1024, typeK: "q8_0", typeV: "q4_0")
+            check("mixed K/V quant smaller than f16/f16", mixed < kvBytes)
+
+            let gemmaSWA = TestFields(
+                contextLengthTrained: 32768, layerCount: 34, embeddingLength: 2560,
+                headCount: 16, headCountKV: 4, fileSizeBytes: 2_500_000_000,
+                keyLength: 256, valueLength: 256, slidingWindow: 1024, slidingWindowPattern: 5
+            )
+            let swaBytes = ModelBudget.exactKVCacheBytes(metadata: gemmaSWA, contextTokens: 16384, typeK: "q8_0", typeV: "q8_0", ubatch: 512)
+            let fullBytes = ModelBudget.exactKVCacheBytes(metadata: gemmaSWA, contextTokens: 16384, typeK: "q8_0", typeV: "q8_0", ubatch: 512, swaFull: true)
+            check("SWA saves substantial KV memory on long context", swaBytes * 2 < fullBytes)
+
+            let breakdown = ModelBudget.analyzeKVBudget(
+                metadata: qwen3, requestedContext: 8192,
+                usableProcessRAMBytes: 6_000_000_000, typeK: "q8_0", typeV: "q8_0"
+            )
+            check("analyzeKVBudget computes positive affordable context", breakdown.maxAffordableContext >= breakdown.maxSafeContext && breakdown.maxSafeContext >= 512)
+        }
 
         print(failures == 0 ? "\nAll checks passed" : "\n\(failures) check(s) failed")
         exit(failures == 0 ? 0 : 1)

@@ -10,6 +10,19 @@ public final class TelemetryManager: ObservableObject, @unchecked Sendable {
     @Published public private(set) var totalTokensServed: UInt64 = 0
     @Published public private(set) var sparklineHistory: [Double] = Array(repeating: 0.0, count: 20)
 
+    @Published public var kvUsedTokens: Int = 0
+    @Published public var kvMaxTokens: Int = 0
+    @Published public var kvBytes: UInt64 = 0
+    @Published public var kvQuantK: String = "q8_0"
+    @Published public var kvQuantV: String = "q8_0"
+    @Published public var thermalStateLabel: String = "NOMINAL"
+    @Published public var isCoolingPaused: Bool = false
+    @Published public var queueDepth: Int = 0
+    @Published public var serverStartDate: Date?
+    @Published public var requestsTotal: Int = 0
+    @Published public var requestsErrors: Int = 0
+    @Published public var prefixCacheHits: Int = 0
+
     private var timer: AnyCancellable?
 
     private init() {
