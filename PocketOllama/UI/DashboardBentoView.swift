@@ -337,7 +337,7 @@ public struct DashboardBentoView: View {
                         config.userHasChosenContext = true
                         // The context window is fixed when llama_init_from_model runs, so
                         // changing it requires a reload to take effect.
-                        if LlamaEngine.shared.isModelReady {
+                        if isModelReady {
                             reloadingForContext = true
                             Task { await reloadModelForContext() }
                         }

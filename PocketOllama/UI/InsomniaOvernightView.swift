@@ -39,105 +39,11 @@ public struct InsomniaOvernightView: View {
             Color.black.ignoresSafeArea()
 
             TimelineView(.periodic(every: 1.0, by: 1.0)) { context in
-                let timeString = Self.clockFormatter.string(from: context.date)
-                VStack(spacing: 14) {
-                    Text(timeString)
-                        .font(.system(size: 88, weight: .light, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundColor(palette.primaryColor)
-                        .minimumScaleFactor(0.5)
-                        .lineLimit(1)
-
-                    if thermal.isCoolingPaused {
-                        Text("PAUSED · COOLING")
-                            .font(.caption.weight(.semibold).monospaced())
-                            .foregroundColor(NightPalette.amber.primaryColor)
-                    }
-
-                    HStack(spacing: 20) {
-                        Text(server.isRunning ? "RUNNING" : "STOPPED")
-                        Text(String(format: "%.1f t/s", telemetry.tokensPerSecond))
-                            .monospacedDigit()
-                        Text(telemetry.thermalStateLabel)
-                    }
-                    .font(.callout.weight(.medium).monospaced())
-                    .foregroundColor(palette.primaryColor)
-
-                    HStack(spacing: 20) {
-                        Text("KV \(Self.formatTokens(telemetry.kvUsedTokens)) / \(Self.formatTokens(telemetry.kvMaxTokens))")
-                            .monospacedDigit()
-                        Text(String(format: "RAM %.1f / %.1f GB", telemetry.ramUsedMB / 1024.0, (telemetry.ramUsedMB + telemetry.ramAvailableMB) / 1024.0))
-                            .monospacedDigit()
-                    }
-                    .font(.caption.monospaced())
-                    .foregroundColor(palette.secondaryColor)
-
-                    Text("\(activeModelDisplay) · \(server.localIPAddress):\(server.formattedPort)")
-                        .font(.caption2.monospaced())
-                        .foregroundColor(palette.secondaryColor)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .padding(24)
-                .offset(x: xOffset, y: yOffset)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Overnight mode")
-                .accessibilityValue(
-                    "Time \(timeString), server \(server.isRunning ? "running" : "stopped"), "
-                    + "\(String(format: "%.1f", telemetry.tokensPerSecond)) tokens per second, "
-                    + "thermal \(telemetry.thermalStateLabel), "
-                    + "KV \(telemetry.kvUsedTokens) of \(telemetry.kvMaxTokens)"
-                )
-                .accessibilityAction(named: "Exit overnight mode") {
-                    isPresented = false
-                }
+                clockContent(date: context.date)
             }
 
             if showControls {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 16) {
-                        ForEach(NightPalette.allCases) { p in
-                            Button(p.rawValue) {
-                                paletteRaw = p.rawValue
-                                scheduleControlsHide()
-                            }
-                            .font(.caption.weight(.semibold).monospaced())
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(Color.white.opacity(palette == p ? 0.14 : 0.05))
-                            .foregroundColor(p.primaryColor.opacity(2.2))
-                            .clipShape(Capsule())
-                        }
-
-                        ZStack {
-                            Circle()
-                                .stroke(Color.white.opacity(0.2), lineWidth: 3)
-                                .frame(width: 44, height: 44)
-                            Circle()
-                                .trim(from: 0, to: holdProgress)
-                                .stroke(palette.primaryColor.opacity(2.2), style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                                .frame(width: 44, height: 44)
-                                .rotationEffect(.degrees(-90))
-                            Text("HOLD")
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .foregroundColor(Color.white.opacity(0.65))
-                        }
-                        .accessibilityLabel("Hold to exit overnight mode")
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { _ in startHoldExit() }
-                                .onEnded { _ in cancelHoldExit() }
-                        )
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
-                    .background(Color.black.opacity(0.85))
-                    .overlay(Capsule().stroke(Color.white.opacity(0.15), lineWidth: 1))
-                    .clipShape(Capsule())
-                    .padding(.bottom, 18)
-                }
-                .transition(.opacity)
+                controlsOverlay
             }
         }
         .contentShape(Rectangle())
@@ -184,6 +90,106 @@ public struct InsomniaOvernightView: View {
                 UIScreen.main.brightness = CGFloat(max(0.01, min(0.25, nightBrightness)))
             }
         }
+    }
+
+    @ViewBuilder
+    private func clockContent(date: Date) -> some View {
+        let timeString = Self.clockFormatter.string(from: date)
+        let tpsText = String(format: "%.1f t/s", telemetry.tokensPerSecond)
+        let kvText = "KV \(Self.formatTokens(telemetry.kvUsedTokens)) / \(Self.formatTokens(telemetry.kvMaxTokens))"
+        let totalGB = (telemetry.ramUsedMB + telemetry.ramAvailableMB) / 1024.0
+        let ramText = String(format: "RAM %.1f / %.1f GB", telemetry.ramUsedMB / 1024.0, totalGB)
+
+        VStack(spacing: 14) {
+            Text(timeString)
+                .font(.system(size: 88, weight: .light, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(palette.primaryColor)
+                .minimumScaleFactor(0.5)
+                .lineLimit(1)
+
+            if thermal.isCoolingPaused {
+                Text("PAUSED · COOLING")
+                    .font(.caption.weight(.semibold).monospaced())
+                    .foregroundColor(NightPalette.amber.primaryColor)
+            }
+
+            HStack(spacing: 20) {
+                Text(server.isRunning ? "RUNNING" : "STOPPED")
+                Text(tpsText).monospacedDigit()
+                Text(telemetry.thermalStateLabel)
+            }
+            .font(.callout.weight(.medium).monospaced())
+            .foregroundColor(palette.primaryColor)
+
+            HStack(spacing: 20) {
+                Text(kvText).monospacedDigit()
+                Text(ramText).monospacedDigit()
+            }
+            .font(.caption.monospaced())
+            .foregroundColor(palette.secondaryColor)
+
+            Text("\(activeModelDisplay) · \(server.localIPAddress):\(server.formattedPort)")
+                .font(.caption2.monospaced())
+                .foregroundColor(palette.secondaryColor)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(24)
+        .offset(x: xOffset, y: yOffset)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Overnight mode")
+        .accessibilityValue("Time \(timeString), \(tpsText), \(telemetry.thermalStateLabel), \(kvText)")
+        .accessibilityAction(named: "Exit overnight mode") {
+            isPresented = false
+        }
+    }
+
+    private var controlsOverlay: some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 16) {
+                ForEach(NightPalette.allCases) { p in
+                    Button(p.rawValue) {
+                        paletteRaw = p.rawValue
+                        scheduleControlsHide()
+                    }
+                    .font(.caption.weight(.semibold).monospaced())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(palette == p ? 0.14 : 0.05))
+                    .foregroundColor(p.primaryColor.opacity(2.2))
+                    .clipShape(Capsule())
+                }
+
+                ZStack {
+                    Circle()
+                        .stroke(Color.white.opacity(0.2), lineWidth: 3)
+                        .frame(width: 44, height: 44)
+                    Circle()
+                        .trim(from: 0, to: holdProgress)
+                        .stroke(palette.primaryColor.opacity(2.2), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .frame(width: 44, height: 44)
+                        .rotationEffect(.degrees(-90))
+                    Text("HOLD")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(Color.white.opacity(0.65))
+                }
+                .accessibilityLabel("Hold to exit overnight mode")
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in startHoldExit() }
+                        .onEnded { _ in cancelHoldExit() }
+                )
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background(Color.black.opacity(0.85))
+            .overlay(Capsule().stroke(Color.white.opacity(0.15), lineWidth: 1))
+            .clipShape(Capsule())
+            .padding(.bottom, 18)
+        }
+        .transition(.opacity)
     }
 
     private func revealControlsTemporarily() {

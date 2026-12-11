@@ -350,8 +350,9 @@ public actor LlamaEngine {
             throw LlamaEngineError.busy
         }
         let id = UUID()
+        let queuedDepth = waitQueue.count + 1
         DispatchQueue.main.async {
-            TelemetryManager.shared.queueDepth = self.waitQueue.count + 1
+            TelemetryManager.shared.queueDepth = queuedDepth
         }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
@@ -362,8 +363,9 @@ public actor LlamaEngine {
                 await self?.cancelQueuedRequest(id: id)
             }
         }
+        let remainingDepth = waitQueue.count
         DispatchQueue.main.async {
-            TelemetryManager.shared.queueDepth = self.waitQueue.count
+            TelemetryManager.shared.queueDepth = remainingDepth
         }
     }
 
@@ -371,8 +373,9 @@ public actor LlamaEngine {
         if let idx = waitQueue.firstIndex(where: { $0.id == id }) {
             let entry = waitQueue.remove(at: idx)
             entry.continuation.resume(throwing: CancellationError())
+            let depth = waitQueue.count
             DispatchQueue.main.async {
-                TelemetryManager.shared.queueDepth = self.waitQueue.count
+                TelemetryManager.shared.queueDepth = depth
             }
         }
     }
@@ -380,8 +383,9 @@ public actor LlamaEngine {
     private func releaseGenerationSlot() {
         if !waitQueue.isEmpty {
             let next = waitQueue.removeFirst()
+            let depth = waitQueue.count
             DispatchQueue.main.async {
-                TelemetryManager.shared.queueDepth = self.waitQueue.count
+                TelemetryManager.shared.queueDepth = depth
             }
             next.continuation.resume()
         } else {
